@@ -7154,6 +7154,35 @@ class TestPMean:
     def wpmean_reference(a, p, weights):
         return (np.sum(weights * a**p) / np.sum(weights))**(1/p)
 
+    @pytest.mark.parametrize("a, p, weights, ref", [
+        ([1, 2, 4], 600, None, 3.9926826192569265),
+        ([100, 200], 150, None, 199.07793582064582),
+        ([1e200, 2e200], 2, None, 1.5811388300841897e200),
+        ([1e-3, 2e-3], -150, None, 0.0010046316744020537),
+        ([2, 4], -2000, None, 2.0006932673076907),
+        ([1e308, 1e-100], 2, [1e-300, 1e300], 1e8),
+        ([1e-200, 2e-200, 1e200], 2, [1, 3, 0], 1.8027756377319947e-200),
+    ])
+    def test_extreme_powers(self, xp, a, p, weights, ref):
+        # gh-26854: references from the defining weighted mean, evaluated
+        # with decimal.Decimal at 100 digits of precision.
+        a = xp.asarray(a, dtype=xp.float64)
+        w = None if weights is None else xp.asarray(weights, dtype=a.dtype)
+        res = stats.pmean(a, p, weights=w)
+        xp_assert_close(res, xp.asarray(ref, dtype=a.dtype), rtol=2e-14, atol=0)
+
+    def test_constant_at_float_max(self, xp):
+        maximum = xp.finfo(xp.float64).max
+        a = xp.full((2,), maximum, dtype=xp.float64)
+        xp_assert_equal(stats.pmean(a, 0.9), a[0])
+
+    def test_dominant_weight_at_float_max(self, xp):
+        maximum = xp.finfo(xp.float64).max
+        a = xp.asarray([maximum / 2, maximum], dtype=xp.float64)
+        w = xp.asarray([1e-300, 1e300], dtype=a.dtype)
+        # The smaller observation changes the relative mean by O(1e-600).
+        xp_assert_close(stats.pmean(a, -0.9, weights=w), a[1], rtol=2e-14)
+
     def test_bad_exponent(self, xp):
         with pytest.raises(ValueError, match='Power mean only defined for'):
             stats.pmean(xp.asarray([1, 2, 3]), xp.asarray([0]))

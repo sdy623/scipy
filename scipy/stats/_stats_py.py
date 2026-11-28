@@ -467,8 +467,61 @@ def pmean(a, p, *, axis=0, dtype=None, weights=None):
     if abs(p) <= p_threshold:
         return _linearized_pmean(a, p, axis=axis, weights=weights, xp=xp)
 
+    if weights is not None:
+        a, weights = xp.broadcast_arrays(a, weights)
+        a, weights = _share_masks(a, weights, xp=xp)
+        unused = (weights == 0) & (a > 0) & xp.isfinite(a)
+        a = xp.where(unused, 0. if p > 0 else xp.inf, a)
+    if xp_size(a) == 0:
+        return _xp_mean(a, axis=axis, weights=weights)
+
+    # Anchor the calculation to a contributing observation, so even the
+    # largest finite constant can be returned without reconstructing it.
+    extreme, fill = (xp.max, 0.) if p > 0 else (xp.min, xp.inf)
+    scale = extreme(xp.where((a > 0) & xp.isfinite(a), a, fill),
+                    axis=axis, keepdims=True)
+    scale = xp.where((scale > 0) & xp.isfinite(scale), scale, 1.)
+
     with np.errstate(divide='ignore', invalid='ignore'):
-        return _xp_mean(a**float(p), axis=axis, weights=weights)**(1/p)
+        # The ratio of fourth roots fits even at opposite float limits.
+        root, ref = a**0.25, scale**0.25
+        term = (root / ref if p > 0 else ref / root)**float(abs(p))
+        if weights is None:
+            mean = xp.mean(term**4, axis=axis)
+            base = mean**0.25
+        else:
+            def binary_scale(x):
+                largest = xp.max(xp.where(xp.isfinite(x), x, 0.),
+                                 axis=axis, keepdims=True)
+                return 2.**xp.floor(xp.log2(xp.where(largest > 0, largest, 1.)))
+
+            # Scale the weighted powers jointly. Apply the original signed
+            # weights before restoring the fourth power to avoid losing terms.
+            wroot = xp.abs(weights)**0.25
+            peak, unit = binary_scale(term * wroot), binary_scale(wroot)
+            r, u = term / peak, 1 / unit
+            num = xp.mean(weights * r * r * r * r, axis=axis)
+            den = xp.mean(weights * u * u * u * u, axis=axis)
+            mean = num / den
+            base = xp.reshape(peak / unit, mean.shape) * xp.abs(mean)**0.25
+
+        # Apply the correction in factors; result/scale itself may underflow.
+        factor = xp.where(mean < 0, -base, base)**(1/p)
+        scale = xp.reshape(scale, mean.shape)
+        if p < 0:
+            # Restore a bounded mean from above, so rounding near float max
+            # cannot overflow and subnormal results are rounded at the end.
+            support = a if weights is None else xp.where(weights != 0, a, 0.)
+            upper = xp.max(support, axis=axis)
+            bounded = (upper > 0) & xp.isfinite(upper)
+            if weights is not None:
+                bounded = bounded & xp.all(weights >= 0, axis=axis)
+            upper = xp.where(bounded, upper, scale)
+            correction = (scale**0.25 / upper**0.25) * factor
+            factor = xp.where(bounded, xp.minimum(correction, 1.), factor)
+            scale = upper
+        magnitude = xp.abs(factor)
+        return scale * magnitude * magnitude * magnitude * factor
 
 
 ModeResult = namedtuple('ModeResult', ('mode', 'count'))
